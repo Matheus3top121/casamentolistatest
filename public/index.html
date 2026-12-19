@@ -51,8 +51,11 @@
     if (/invalid login/i.test(m)) return "E-mail ou senha incorretos.";
     if (/email not confirmed/i.test(m)) return "Confirme o seu e-mail antes de entrar.";
     if (/rate limit/i.test(m)) return "Muitas tentativas. Aguarde alguns minutos.";
+    if (/sending confirmation|sending.*email/i.test(m)) return "O Supabase não conseguiu enviar o e-mail de confirmação. Desligue \"Confirm email\" no Supabase. (" + m + ")";
+    if (/invalid api key|no api key/i.test(m)) return "Chave do Supabase inválida. (" + m + ")";
+    if (/failed to fetch|network/i.test(m)) return "Sem conexão com o Supabase. (" + m + ")";
     if (/password/i.test(m)) return "A senha precisa ter pelo menos 8 caracteres.";
-    return "Não foi possível concluir. Tente novamente.";
+    return "Não foi possível concluir. Detalhe: " + (m || "erro desconhecido");
   }
 
   function abrir() {
