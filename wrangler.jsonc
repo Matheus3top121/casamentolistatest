@@ -1,5 +1,5 @@
 {
-  "name": "lista-casamento",
+  "name": "casamentolistatest",
   "main": "worker.js",
   "compatibility_date": "2025-06-05",
   "assets": {
@@ -7,6 +7,8 @@
     "binding": "ASSETS"
   },
   "vars": {
-    "ENTRADA_GRATIS": "true"
+    "ENTRADA_GRATIS": "true",
+    "SUPABASE_URL": "https://aqzhzwuftfywzufkoewe.supabase.co",
+    "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_swb-dDZX1DnKd_dZwjAwqA_AgNgEnJs"
   }
 }
