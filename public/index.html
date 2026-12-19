@@ -28,6 +28,18 @@
   #lpg-msg.info{display:block;background:#eef5ea;color:#2f5a22}
   #lpg-preco{font-size:2rem;font-family:Georgia,serif;color:#7a4b3a;margin:4px 0 8px}
   .lpg-oculto{display:none}
+  #lpg-box{max-height:calc(100vh - 36px);overflow-y:auto}
+  #lpg-box .lpg-dupla{display:grid;grid-template-columns:1fr 1fr;gap:0 12px}
+  @media (max-width:440px){#lpg-box .lpg-dupla{grid-template-columns:1fr}}
+  #lpg-box .lpg-senha{position:relative}
+  #lpg-box .lpg-senha input{padding-right:64px}
+  #lpg-box .lpg-ver{position:absolute;right:8px;top:50%;transform:translateY(-50%);background:none;border:0;color:#7a4b3a;font-size:.8rem;font-weight:600;cursor:pointer;padding:6px}
+  #lpg-box .lpg-dica{font-size:.78rem;color:#9a8f87;margin-top:5px}
+  #lpg-box .lpg-passos{display:flex;gap:6px;margin:0 0 16px}
+  #lpg-box .lpg-passos span{flex:1;height:4px;border-radius:4px;background:#eee4da}
+  #lpg-box .lpg-passos span.on{background:#b5705a}
+  #lpg-box .lpg-resumo{background:#faf6f2;border:1px solid #eee4da;border-radius:12px;padding:12px 14px;font-size:.9rem;line-height:1.55;margin:6px 0 4px;color:#4a413c}
+  #lpg-box .lpg-resumo b{color:#2d2926}
 </style>
 <script>
 (function () {
@@ -77,16 +89,29 @@
         '<section id="lpg-auth">' +
           '<h2 id="lpg-t">Criar conta dos noivos</h2>' +
           '<p class="sub" id="lpg-s">Crie a sua conta para montar a lista de presentes.</p>' +
-          '<form id="lpg-form">' +
-            '<label for="lpg-email">E-mail</label><input id="lpg-email" type="email" autocomplete="email" required>' +
-            '<label for="lpg-senha">Senha (mínimo 8 caracteres)</label><input id="lpg-senha" type="password" autocomplete="current-password" minlength="8" required>' +
+          '<div class="lpg-passos" id="lpg-passos-a"><span class="on"></span><span></span></div>' +
+          '<form id="lpg-form" novalidate>' +
+            '<div class="lpg-so-cad">' +
+              '<label for="lpg-nome">Nome completo</label><input id="lpg-nome" type="text" autocomplete="name" placeholder="Ex.: Ana Souza Lima">' +
+              '<label for="lpg-tel">Número de contato (WhatsApp)</label><input id="lpg-tel" type="tel" inputmode="numeric" autocomplete="tel-national" placeholder="(65) 99999-9999" maxlength="15">' +
+            '</div>' +
+            '<label for="lpg-email">E-mail</label><input id="lpg-email" type="email" autocomplete="email" placeholder="voce@email.com">' +
+            '<label for="lpg-senha">Senha</label>' +
+            '<div class="lpg-senha"><input id="lpg-senha" type="password" autocomplete="new-password"><button class="lpg-ver" type="button" data-alvo="lpg-senha">Mostrar</button></div>' +
+            '<div class="lpg-dica lpg-so-cad">Mínimo de 8 caracteres.</div>' +
+            '<div class="lpg-so-cad">' +
+              '<label for="lpg-senha2">Confirmar senha</label>' +
+              '<div class="lpg-senha"><input id="lpg-senha2" type="password" autocomplete="new-password"><button class="lpg-ver" type="button" data-alvo="lpg-senha2">Mostrar</button></div>' +
+            '</div>' +
             '<button class="lpg-main" id="lpg-go" type="submit">Criar conta</button>' +
           '</form>' +
           '<button class="lpg-link" id="lpg-troca" type="button">Já tenho conta. Entrar</button>' +
         '</section>' +
         '<section id="lpg-pagar" class="lpg-oculto">' +
-          '<h2>Quase lá!</h2>' +
-          '<p class="sub" id="lpg-pagar-s">Falta só a taxa de inscrição para liberar o seu painel.</p>' +
+          '<div class="lpg-passos"><span class="on"></span><span class="on"></span></div>' +
+          '<h2>Confirme o pagamento</h2>' +
+          '<p class="sub" id="lpg-pagar-s">Confirme o pagamento para liberar o seu cadastro. Você paga uma vez só: depois é só entrar com o seu e-mail e senha.</p>' +
+          '<div class="lpg-resumo" id="lpg-resumo"></div>' +
           '<div id="lpg-preco"></div>' +
           '<button class="lpg-main" id="lpg-pagar-b" type="button">Pagar taxa de inscrição</button>' +
           '<button class="lpg-link" id="lpg-sair" type="button">Sair desta conta</button>' +
@@ -100,6 +125,7 @@
       document.body.appendChild(ov);
 
       function $(id) { return ov.querySelector("#" + id); }
+      function esc(v) { return String(v).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); }
       function aviso(t, tipo) { var m = $("lpg-msg"); m.textContent = t || ""; m.className = t ? tipo : ""; }
       function tela(n) {
         ["lpg-auth", "lpg-pagar", "lpg-aguarde"].forEach(function (id) {
@@ -124,8 +150,45 @@
         $("lpg-s").textContent = modoCadastro ? "Crie a sua conta para montar a lista de presentes." : "Entre com o seu e-mail e senha.";
         $("lpg-go").textContent = modoCadastro ? "Criar conta" : "Entrar";
         $("lpg-troca").textContent = modoCadastro ? "Já tenho conta. Entrar" : "Ainda não tenho conta. Cadastrar";
+        ajustarModo();
         aviso("");
       };
+
+      function ajustarModo() {
+        ov.querySelectorAll(".lpg-so-cad").forEach(function (el) { el.classList.toggle("lpg-oculto", !modoCadastro); });
+        $("lpg-passos-a").classList.toggle("lpg-oculto", !modoCadastro);
+        $("lpg-senha").setAttribute("autocomplete", modoCadastro ? "new-password" : "current-password");
+      }
+      ajustarModo();
+
+      ov.querySelectorAll(".lpg-ver").forEach(function (b) {
+        b.onclick = function () {
+          var i = $(b.getAttribute("data-alvo"));
+          var ver = i.type === "password";
+          i.type = ver ? "text" : "password";
+          b.textContent = ver ? "Ocultar" : "Mostrar";
+        };
+      });
+
+      function soDigitos(v) { return String(v || "").replace(/\D/g, ""); }
+      $("lpg-tel").oninput = function () {
+        var d = soDigitos(this.value).slice(0, 11), f = d;
+        if (d.length > 2) f = "(" + d.slice(0, 2) + ") " + d.slice(2);
+        if (d.length > 6) f = "(" + d.slice(0, 2) + ") " + d.slice(2, d.length === 11 ? 7 : 6) + "-" + d.slice(d.length === 11 ? 7 : 6);
+        this.value = f;
+      };
+
+      function validar(email, senha) {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return "Digite um e-mail válido.";
+        if (!modoCadastro) return senha ? "" : "Digite a sua senha.";
+        var nome = $("lpg-nome").value.trim().replace(/\s+/g, " ");
+        if (nome.split(" ").length < 2) return "Digite o seu nome completo (nome e sobrenome).";
+        var tel = soDigitos($("lpg-tel").value);
+        if (tel.length < 10) return "Digite o número de contato com DDD.";
+        if (senha.length < 8) return "A senha precisa ter pelo menos 8 caracteres.";
+        if (senha !== $("lpg-senha2").value) return "As senhas não são iguais.";
+        return "";
+      }
 
       $("lpg-form").onsubmit = function (e) {
         e.preventDefault();
@@ -134,8 +197,19 @@
         botao.disabled = true;
         var email = $("lpg-email").value.trim();
         var senha = $("lpg-senha").value;
+        var erroForm = validar(email, senha);
+        if (erroForm) { botao.disabled = false; return aviso(erroForm, "erro"); }
         var req = modoCadastro
-          ? sb.auth.signUp({ email: email, password: senha })
+          ? sb.auth.signUp({
+              email: email,
+              password: senha,
+              options: {
+                data: {
+                  nome: $("lpg-nome").value.trim().replace(/\s+/g, " "),
+                  telefone: soDigitos($("lpg-tel").value)
+                }
+              }
+            })
           : sb.auth.signInWithPassword({ email: email, password: senha });
         req.then(function (r) {
           botao.disabled = false;
@@ -198,6 +272,14 @@
                 });
               }, 3000);
             } else {
+              var md = s.user.user_metadata || {};
+              var tel = String(md.telefone || "");
+              var telF = tel.length >= 10 ? "(" + tel.slice(0, 2) + ") " + tel.slice(2, tel.length - 4) + "-" + tel.slice(-4) : tel;
+              var linhas = [];
+              if (md.nome) linhas.push("<b>Nome:</b> " + esc(md.nome));
+              if (telF) linhas.push("<b>Contato:</b> " + esc(telF));
+              linhas.push("<b>E-mail:</b> " + esc(s.user.email));
+              $("lpg-resumo").innerHTML = linhas.join("<br>");
               tela("lpg-pagar");
             }
           });
