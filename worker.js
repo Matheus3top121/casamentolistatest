@@ -126,6 +126,61 @@ function lerProduto(html) {
   };
 }
 
+// Robôs de prévia de link (WhatsApp, Facebook) costumam receber a página com foto e nome
+const AGENTES = [
+  "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+  "WhatsApp/2.23.20.0 A",
+  CABECALHOS_NAVEGADOR["User-Agent"],
+];
+
+async function abrirSeguindo(urlInicial, agente) {
+  let url = new URL(urlInicial);
+  let resp;
+  for (let i = 0; i < 6; i++) {
+    resp = await fetch(url.toString(), {
+      headers: { ...CABECALHOS_NAVEGADOR, "User-Agent": agente },
+      redirect: "manual",
+    });
+    const prox = resp.status >= 300 && resp.status < 400 && resp.headers.get("Location");
+    if (!prox) break;
+    url = new URL(prox, url);
+    if (url.protocol !== "https:" || !hostPermitido(url.hostname)) throw new Error("site não permitido");
+  }
+  return { resp, url };
+}
+
+// Acha os códigos do produto (MLB...) em qualquer endereço do caminho
+function codigosML(texto) {
+  const t = decodeURIComponent(decodeURIComponent(String(texto || "")));
+  const item = (t.match(/item_id[:=]\s*(MLB\d{6,})/i) || t.match(/\/(MLB-?\d{6,})(?:[-_?#/]|$)/i) || [])[1];
+  const prod = (t.match(/\/p\/(MLB\d{6,})/i) || [])[1];
+  return { item: item && item.replace("-", ""), prod };
+}
+
+async function viaAPI(cod, diag) {
+  const pegar = async (u) => {
+    const r = await fetch(u, { headers: { Accept: "application/json", "User-Agent": CABECALHOS_NAVEGADOR["User-Agent"] } });
+    diag.push(`api ${u.replace("https://api.mercadolibre.com", "")} → ${r.status}`);
+    return r.ok ? r.json() : null;
+  };
+  if (cod.item) {
+    const d = await pegar(`https://api.mercadolibre.com/items/${cod.item}`);
+    if (d && (d.title || d.pictures)) {
+      const foto = (d.pictures && d.pictures[0] && (d.pictures[0].secure_url || d.pictures[0].url)) || d.thumbnail || "";
+      return { img: foto.replace(/^http:/, "https:"), nome: d.title || "", preco: d.price || null };
+    }
+  }
+  if (cod.prod) {
+    const d = await pegar(`https://api.mercadolibre.com/products/${cod.prod}`);
+    if (d && (d.name || d.pictures)) {
+      const foto = (d.pictures && d.pictures[0] && d.pictures[0].url) || "";
+      const preco = d.buy_box_winner && d.buy_box_winner.price;
+      return { img: foto.replace(/^http:/, "https:"), nome: d.name || "", preco: preco || null };
+    }
+  }
+  return null;
+}
+
 async function produto(request) {
   const alvo = new URL(request.url).searchParams.get("u") || "";
   let url;
@@ -137,23 +192,31 @@ async function produto(request) {
   if (url.protocol !== "https:" || !hostPermitido(url.hostname))
     return jsonResp({ erro: "Por enquanto só funciona com links do Mercado Livre." }, 400);
 
-  // Segue os redirecionamentos (ex.: meli.la -> página do produto), sempre conferindo o site
-  let resp;
-  for (let i = 0; i < 6; i++) {
-    resp = await fetch(url.toString(), { headers: CABECALHOS_NAVEGADOR, redirect: "manual" });
-    const prox = resp.status >= 300 && resp.status < 400 && resp.headers.get("Location");
-    if (!prox) break;
-    url = new URL(prox, url);
-    if (url.protocol !== "https:" || !hostPermitido(url.hostname))
-      return jsonResp({ erro: "O link levou para um site não permitido." }, 400);
+  const diag = [];
+  let caminho = url.toString();
+  for (const agente of AGENTES) {
+    try {
+      const { resp, url: final } = await abrirSeguindo(url, agente);
+      caminho += " " + final.toString();
+      const bloqueio = /account-verification|captcha|login/i.test(final.pathname);
+      diag.push(`${agente.slice(0, 18)} → ${resp.status}${bloqueio ? " (verificação)" : ""}`);
+      if (!resp.ok || bloqueio) continue;
+      const dados = lerProduto((await resp.text()).slice(0, 2_000_000));
+      if (dados.img || dados.nome) return jsonResp({ ...dados, via: "página", diag });
+    } catch (e) {
+      diag.push(`${agente.slice(0, 18)} → erro: ${e.message}`);
+    }
   }
-  if (!resp.ok) return jsonResp({ erro: `A loja recusou o acesso (${resp.status}).`, final: url.toString() }, 502);
 
-  const html = (await resp.text()).slice(0, 2_000_000);
-  const dados = lerProduto(html);
-  if (!dados.img && !dados.nome)
-    return jsonResp({ erro: "Não encontramos os dados do produto nessa página.", final: url.toString() }, 404);
-  return jsonResp({ ...dados, final: url.toString() });
+  const cod = codigosML(caminho);
+  diag.push(`códigos: item=${cod.item || "-"} produto=${cod.prod || "-"}`);
+  try {
+    const dados = await viaAPI(cod, diag);
+    if (dados && (dados.img || dados.nome)) return jsonResp({ ...dados, via: "api", diag });
+  } catch (e) {
+    diag.push("api erro: " + e.message);
+  }
+  return jsonResp({ erro: "O Mercado Livre não liberou os dados desse produto.", diag }, 404);
 }
 
 export default {
