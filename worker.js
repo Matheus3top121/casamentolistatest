@@ -126,27 +126,20 @@ function lerProduto(html) {
   };
 }
 
-// Robôs de prévia de link (WhatsApp, Facebook) costumam receber a página com foto e nome
-const AGENTES = [
-  "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
-  "WhatsApp/2.23.20.0 A",
-  CABECALHOS_NAVEGADOR["User-Agent"],
-];
-
-async function abrirSeguindo(urlInicial, agente) {
+// Segue só os redirecionamentos do link curto (meli.la) para descobrir o código do produto.
+// Não lê a página da loja: os dados vêm da API oficial do Mercado Livre.
+async function enderecosDoLink(urlInicial) {
   let url = new URL(urlInicial);
-  let resp;
+  let caminho = url.toString();
   for (let i = 0; i < 6; i++) {
-    resp = await fetch(url.toString(), {
-      headers: { ...CABECALHOS_NAVEGADOR, "User-Agent": agente },
-      redirect: "manual",
-    });
+    const resp = await fetch(url.toString(), { method: "HEAD", redirect: "manual" });
     const prox = resp.status >= 300 && resp.status < 400 && resp.headers.get("Location");
     if (!prox) break;
     url = new URL(prox, url);
-    if (url.protocol !== "https:" || !hostPermitido(url.hostname)) throw new Error("site não permitido");
+    if (url.protocol !== "https:" || !hostPermitido(url.hostname)) break;
+    caminho += " " + url.toString();
   }
-  return { resp, url };
+  return caminho;
 }
 
 // Acha os códigos do produto (MLB...) em qualquer endereço do caminho
@@ -159,7 +152,7 @@ function codigosML(texto) {
 
 async function viaAPI(cod, diag) {
   const pegar = async (u) => {
-    const r = await fetch(u, { headers: { Accept: "application/json", "User-Agent": CABECALHOS_NAVEGADOR["User-Agent"] } });
+    const r = await fetch(u, { headers: { Accept: "application/json" } });
     diag.push(`api ${u.replace("https://api.mercadolibre.com", "")} → ${r.status}`);
     return r.ok ? r.json() : null;
   };
@@ -194,18 +187,10 @@ async function produto(request) {
 
   const diag = [];
   let caminho = url.toString();
-  for (const agente of AGENTES) {
-    try {
-      const { resp, url: final } = await abrirSeguindo(url, agente);
-      caminho += " " + final.toString();
-      const bloqueio = /account-verification|captcha|login/i.test(final.pathname);
-      diag.push(`${agente.slice(0, 18)} → ${resp.status}${bloqueio ? " (verificação)" : ""}`);
-      if (!resp.ok || bloqueio) continue;
-      const dados = lerProduto((await resp.text()).slice(0, 2_000_000));
-      if (dados.img || dados.nome) return jsonResp({ ...dados, via: "página", diag });
-    } catch (e) {
-      diag.push(`${agente.slice(0, 18)} → erro: ${e.message}`);
-    }
+  try {
+    caminho = await enderecosDoLink(url);
+  } catch (e) {
+    diag.push("link: " + e.message);
   }
 
   const cod = codigosML(caminho);
