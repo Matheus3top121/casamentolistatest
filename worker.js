@@ -1,248 +1,150 @@
-// worker.js
-// Recebe todas as visitas:
-//   /api/registrar  grava presentes, recados e confirmações de presença dos convidados e avisa os noivos por e-mail
-//   /api/foto       entrega as fotos dos produtos do Mercado Livre
-//   /api/config, /api/criar-pagamento, /api/webhook  cadastro e pagamento da inscrição
-// Todo o resto entrega o site (a pasta public).
+// Worker da lista de presentes (Cloudflare) — mesma lógica da versão PHP da HostGator.
+// Rotas: /api/config, /api/foto, /api/criar-pagamento, /api/webhook-mp.
+// O resto (index.html) vem dos arquivos estáticos do Worker (binding ASSETS).
+//
+// Variáveis (Settings > Variables and Secrets):
+//   SUPABASE_URL          ex.: https://aqzhzwuftfywzufkoewe.supabase.co
+//   SUPABASE_SERVICE_KEY  (Secret) chave secret/service_role do Supabase
+//   MP_ACCESS_TOKEN       (Secret) Access Token de produção do Mercado Pago
+//   GRATIS, VALOR         opcionais, só reserva (o normal é a tabela "config" do Supabase)
 
-import { onRequestGet as configGet } from "./functions/api/config.js";
-import { onRequestPost as criarPagamentoPost } from "./functions/api/criar-pagamento.js";
-import { onRequestPost as webhookPost } from "./functions/api/webhook.js";
-
-const json = (dados, status = 200) =>
-  new Response(JSON.stringify(dados), {
+const json = (d, status = 200) =>
+  new Response(JSON.stringify(d), {
     status,
-    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
   });
 
-// ---------- Fotos dos produtos ----------
-
-// Sites de onde o /api/foto aceita buscar imagens
-const FOTOS_PERMITIDAS = ["http2.mlstatic.com"];
-
-// Busca a foto do produto no servidor e entrega como se fosse do próprio site.
-// Assim o Mercado Livre não bloqueia a imagem por estar dentro de outro site.
-async function foto(request, ctx) {
-  const alvo = new URL(request.url).searchParams.get("u") || "";
-  let url;
-  try {
-    url = new URL(alvo);
-  } catch {
-    return new Response("Endereço inválido", { status: 400 });
-  }
-  if (url.protocol !== "https:" || !FOTOS_PERMITIDAS.includes(url.hostname))
-    return new Response("Site não permitido", { status: 403 });
-
-  const cache = caches.default;
-  const chave = new Request(request.url, { method: "GET" });
-  const guardada = await cache.match(chave);
-  if (guardada) return guardada;
-
-  const r = await fetch(url.toString(), {
-    headers: { Accept: "image/avif,image/webp,image/png,image/*,*/*;q=0.8" },
-    cf: { cacheEverything: true, cacheTtl: 604800 },
+const supa = (env, metodo, caminho, corpo, extra = {}) =>
+  fetch(env.SUPABASE_URL.replace(/\/$/, "") + caminho, {
+    method: metodo,
+    headers: {
+      apikey: env.SUPABASE_SERVICE_KEY,
+      Authorization: "Bearer " + env.SUPABASE_SERVICE_KEY,
+      "Content-Type": "application/json",
+      ...extra,
+    },
+    body: corpo === undefined ? undefined : JSON.stringify(corpo),
   });
-  const tipo = r.headers.get("Content-Type") || "";
-  if (!r.ok || !tipo.startsWith("image/"))
-    return new Response("Foto indisponível", { status: 502 });
 
-  const resposta = new Response(r.body, {
-    headers: { "Content-Type": tipo, "Cache-Control": "public, max-age=604800" },
-  });
-  ctx.waitUntil(cache.put(chave, resposta.clone()));
-  return resposta;
-}
-
-// ---------- Presentes, recados e presenças dos convidados ----------
-
-const URL_SUPABASE_PADRAO = "https://aqzhzwuftfywzufkoewe.supabase.co";
-const FORMAS = ["Pix", "Loja online", "Combinar com os noivos"];
-
-const texto = (v, max) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, max);
-const textoLongo = (v, max) => String(v ?? "").replace(/\r/g, "").trim().slice(0, max);
-const brl = (n) => Number(n).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
-
-function supa(env) {
-  const base = (env.SUPABASE_URL || URL_SUPABASE_PADRAO) + "/rest/v1/";
-  const chave = env.SUPABASE_SECRET_KEY;
-  return async (caminho, opcoes = {}) => {
-    const r = await fetch(base + caminho, {
-      ...opcoes,
-      headers: {
-        apikey: chave,
-        "Content-Type": "application/json",
-        Prefer: "return=representation",
-        ...(opcoes.headers || {}),
-      },
-    });
-    const corpo = await r.text();
-    let dados = null;
-    try {
-      dados = corpo ? JSON.parse(corpo) : null;
-    } catch {}
-    if (!r.ok) throw new Error(`Supabase ${r.status}: ${corpo.slice(0, 200)}`);
-    return dados;
+async function lerConfig(env) {
+  const c = {
+    gratis: String(env.GRATIS ?? "false").toLowerCase() === "true",
+    valor: Number(env.VALOR ?? 30) || 30,
   };
+  try {
+    const r = await supa(env, "GET", "/rest/v1/config?select=gratis,valor&id=eq.1");
+    if (r.ok) {
+      const d = await r.json();
+      if (d[0]) {
+        if (d[0].gratis != null) c.gratis = !!d[0].gratis;
+        if (Number(d[0].valor) > 0) c.valor = Number(d[0].valor);
+      }
+    }
+  } catch {}
+  return c;
 }
 
-// Envia o aviso por e-mail (Resend). Se a chave não estiver configurada, não faz nada.
-async function avisar(env, db, assunto, mensagem) {
-  try {
-    if (!env.RESEND_API_KEY) return;
-    let destino = env.EMAIL_AVISO || "";
-    if (!destino) {
-      const s = await db("site?id=eq.1&select=dono_email");
-      destino = (s && s[0] && s[0].dono_email) || "";
-    }
-    if (!destino) return;
-    const r = await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        from: env.EMAIL_REMETENTE || "Lista de Presentes <onboarding@resend.dev>",
-        to: destino.split(",").map((e) => e.trim()).filter(Boolean),
-        subject: assunto,
-        text: mensagem,
-      }),
-    });
-    if (!r.ok) console.log("Erro ao enviar e-mail:", r.status, await r.text());
-  } catch (e) {
-    console.log("Erro ao enviar e-mail:", e);
-  }
+async function jaPago(env, uid) {
+  const r = await supa(env, "GET", "/rest/v1/perfis?select=pago&id=eq." + encodeURIComponent(uid));
+  if (!r.ok) return false;
+  const d = await r.json();
+  return !!(d[0] && d[0].pago);
 }
 
-async function registrar(request, env, ctx) {
-  if (!env.SUPABASE_SECRET_KEY) return json({ erro: "Servidor sem a chave do Supabase." }, 500);
-  let b;
-  try {
-    b = await request.json();
-  } catch {
-    return json({ erro: "Dados inválidos." }, 400);
+async function marcarPago(env, uid) {
+  const r = await supa(env, "PATCH", "/rest/v1/perfis?id=eq." + encodeURIComponent(uid), { pago: true }, { Prefer: "return=representation" });
+  if (r.ok && (await r.json()).length > 0) return true;
+  const r2 = await supa(env, "POST", "/rest/v1/perfis", { id: uid, pago: true }, { Prefer: "return=minimal" });
+  return r2.ok;
+}
+
+async function foto(request, url, ctx) {
+  const u = (url.searchParams.get("u") || "").trim();
+  if (!/^https:\/\/http2\.mlstatic\.com\/[A-Za-z0-9._~%\/-]+$/.test(u)) return new Response("link inválido", { status: 400 });
+  const cache = caches.default;
+  const chave = new Request(url.toString(), { method: "GET" });
+  const emCache = await cache.match(chave);
+  if (emCache) return emCache;
+  const r = await fetch(u, { headers: { Accept: "image/*", "User-Agent": "Mozilla/5.0" }, redirect: "manual" });
+  const tipo = r.headers.get("Content-Type") || "";
+  if (r.status !== 200 || !tipo.startsWith("image/")) return new Response("foto indisponível", { status: 502 });
+  const resp = new Response(r.body, {
+    headers: { "Content-Type": tipo, "Cache-Control": "public, max-age=604800", "X-Content-Type-Options": "nosniff" },
+  });
+  ctx.waitUntil(cache.put(chave, resp.clone()));
+  return resp;
+}
+
+async function criarPagamento(request, env, url) {
+  if (request.method !== "POST") return json({ erro: "Método não permitido" }, 405);
+  const m = /^Bearer\s+(.+)$/i.exec(request.headers.get("Authorization") || "");
+  if (!m) return json({ erro: "Faça login novamente." }, 401);
+  const ru = await fetch(env.SUPABASE_URL.replace(/\/$/, "") + "/auth/v1/user", {
+    headers: { apikey: env.SUPABASE_SERVICE_KEY, Authorization: "Bearer " + m[1] },
+  });
+  const user = ru.ok ? await ru.json() : null;
+  if (!user || !user.id) return json({ erro: "Sessão expirada. Entre de novo." }, 401);
+
+  if (await jaPago(env, user.id)) return json({ jaPagou: true });
+  const conf = await lerConfig(env);
+  if (conf.gratis) {
+    return (await marcarPago(env, user.id))
+      ? json({ jaPagou: true })
+      : json({ erro: "Não foi possível liberar o acesso agora. Tente de novo." }, 500);
   }
-  const db = supa(env);
-  const site = new URL(request.url).origin;
 
-  try {
-    if (b.tipo === "presente") {
-      const convidado = texto(b.convidado, 80);
-      const presenteId = Number(b.presente_id);
-      const cotas = Math.floor(Number(b.cotas) || 1);
-      const forma = FORMAS.includes(b.forma) ? b.forma : null;
-      const mensagem = textoLongo(b.mensagem, 400);
-      const id = /^r\d{10,16}$/.test(String(b.id || "")) ? b.id : "r" + Date.now();
-      if (convidado.length < 3) return json({ erro: "Digite o seu nome completo." }, 400);
-      if (!forma) return json({ erro: "Forma de pagamento inválida." }, 400);
-      if (!(cotas >= 1 && cotas <= 50)) return json({ erro: "Quantidade inválida." }, 400);
+  const base = url.origin;
+  const rp = await fetch("https://api.mercadopago.com/checkout/preferences", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + env.MP_ACCESS_TOKEN, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      items: [{ title: "Taxa de inscrição - Lista de Presentes", quantity: 1, currency_id: "BRL", unit_price: Math.round(conf.valor * 100) / 100 }],
+      payer: { email: user.email || "" },
+      external_reference: user.id,
+      back_urls: { success: base + "/?pagamento=retorno", pending: base + "/?pagamento=retorno", failure: base + "/?pagamento=retorno" },
+      auto_return: "approved",
+      notification_url: base + "/api/webhook-mp",
+      statement_descriptor: "LISTA PRESENTES",
+    }),
+  });
+  const d = rp.ok ? await rp.json() : null;
+  if (d && d.init_point) return json({ url: d.init_point });
+  return json({ erro: "Não foi possível iniciar o pagamento. Tente novamente em instantes." }, 502);
+}
 
-      const s = await db("site?id=eq.1&select=dados");
-      const dados = (s && s[0] && s[0].dados) || {};
-      const presente = (dados.gifts || []).find((g) => Number(g.id) === presenteId);
-      if (!presente) return json({ erro: "Esse presente não está mais na lista. Atualize a página." }, 409);
+async function webhook(request, env, url) {
+  let corpo = {};
+  try { corpo = await request.json(); } catch {}
+  const q = url.searchParams;
+  const tipo = corpo.type || corpo.topic || q.get("type") || q.get("topic") || "";
+  const id = String((corpo.data && corpo.data.id) || q.get("data.id") || q.get("data_id") || q.get("id") || "");
+  if (tipo !== "payment" || !/^\d+$/.test(id)) return json({ ok: true });
 
-      const dados_ = await db(`registros?presente_id=eq.${presenteId}&select=cotas`);
-      const usadas = (dados_ || []).reduce((t, r) => t + (r.cotas || 0), 0);
-      const totalCotas = Math.max(1, Number(presente.cot) || 1);
-      if (usadas + cotas > totalCotas)
-        return json({ erro: "Esse presente acabou de ser escolhido por outra pessoa. Escolha outro." }, 409);
-
-      const valor = Math.round((Number(presente.p) / totalCotas) * cotas * 100) / 100;
-      await db("registros", {
-        method: "POST",
-        body: JSON.stringify({
-          id,
-          convidado,
-          presente_id: presenteId,
-          presente_nome: texto(presente.n, 120),
-          cotas,
-          valor,
-          forma,
-          mensagem,
-        }),
-      });
-
-      ctx.waitUntil(
-        avisar(
-          env,
-          db,
-          `🎁 ${convidado} deu um presente: ${presente.n}`,
-          [
-            `${convidado} registrou um presente na lista de vocês!`,
-            "",
-            `Presente: ${presente.n}${totalCotas > 1 ? ` (${cotas} de ${totalCotas} cotas)` : ""}`,
-            `Valor: ${brl(valor)}`,
-            `Forma de pagamento: ${forma}`,
-            mensagem ? `Recado: "${mensagem}"` : "",
-            "",
-            forma === "Pix" ? "Confira no app do banco se o Pix caiu e marque como confirmado no painel." : "",
-            `Painel dos noivos: ${site}/#admin`,
-          ]
-            .filter((l, i, a) => l !== "" || a[i - 1] !== "")
-            .join("\n")
-        )
-      );
-      return json({ ok: true });
-    }
-
-    if (b.tipo === "recado") {
-      const nome = texto(b.nome, 80);
-      const msg = textoLongo(b.texto, 400);
-      if (nome.length < 3) return json({ erro: "Digite o seu nome." }, 400);
-      if (msg.length < 3) return json({ erro: "Escreva uma mensagem com pelo menos 3 letras." }, 400);
-      await db("recados", { method: "POST", body: JSON.stringify({ nome, texto: msg }) });
-      return json({ ok: true });
-    }
-
-    if (b.tipo === "presenca") {
-      const nome = texto(b.nome, 80);
-      const vai = b.vai === true;
-      const pessoas = vai ? Math.min(20, Math.max(1, Math.floor(Number(b.pessoas) || 1))) : 0;
-      const contato = String(b.contato || "").replace(/\D/g, "").slice(0, 11);
-      const obs = textoLongo(b.obs, 400);
-      if (nome.length < 3) return json({ erro: "Digite o seu nome completo." }, 400);
-      await db("presencas", { method: "POST", body: JSON.stringify({ nome, vai, pessoas, contato, obs }) });
-
-      ctx.waitUntil(
-        avisar(
-          env,
-          db,
-          vai ? `✅ ${nome} confirmou presença (${pessoas} ${pessoas === 1 ? "pessoa" : "pessoas"})` : `${nome} não poderá ir`,
-          [
-            vai ? `${nome} confirmou presença no casamento!` : `${nome} avisou que não poderá ir ao casamento.`,
-            vai ? `Pessoas: ${pessoas}` : "",
-            contato ? `WhatsApp: ${contato}` : "",
-            obs ? `Observação: "${obs}"` : "",
-            "",
-            `Veja todas as respostas no painel, aba Presença: ${site}/#admin`,
-          ]
-            .filter(Boolean)
-            .join("\n")
-        )
-      );
-      return json({ ok: true });
-    }
-
-    return json({ erro: "Tipo de registro desconhecido." }, 400);
-  } catch (e) {
-    console.log("Erro em /api/registrar:", e);
-    return json({ erro: "Não foi possível registrar agora. Tente de novo em instantes." }, 500);
+  const r = await fetch("https://api.mercadopago.com/v1/payments/" + id, {
+    headers: { Authorization: "Bearer " + env.MP_ACCESS_TOKEN },
+  });
+  if (!r.ok) return json({ ok: false }, 500); // o Mercado Pago tenta de novo
+  const p = await r.json();
+  const uid = String(p.external_reference || "");
+  const conf = await lerConfig(env);
+  if (p.status === "approved" && /^[0-9a-f-]{36}$/i.test(uid) && Number(p.transaction_amount || 0) >= conf.valor) {
+    if (!(await marcarPago(env, uid))) return json({ ok: false }, 500);
   }
+  return json({ ok: true });
 }
 
 export default {
   async fetch(request, env, ctx) {
-    const { pathname } = new URL(request.url);
-
-    if (pathname === "/api/registrar" && request.method === "POST") return registrar(request, env, ctx);
-    if (pathname === "/api/foto" && request.method === "GET") return foto(request, ctx);
-    if (pathname === "/api/config" && request.method === "GET")
-      return configGet({ request, env });
-    if (pathname === "/api/criar-pagamento" && request.method === "POST")
-      return criarPagamentoPost({ request, env });
-    if (pathname === "/api/webhook" && request.method === "POST")
-      return webhookPost({ request, env });
-
-    if (pathname.startsWith("/api/")) return new Response("Não encontrado", { status: 404 });
-
+    const url = new URL(request.url);
+    const p = url.pathname.replace(/\/$/, "");
+    try {
+      if (p === "/api/config") return json(await lerConfig(env));
+      if (p === "/api/foto") return await foto(request, url, ctx);
+      if (p === "/api/criar-pagamento") return await criarPagamento(request, env, url);
+      if (p === "/api/webhook-mp") return await webhook(request, env, url);
+    } catch (e) {
+      return json({ erro: "Erro no servidor. Tente de novo." }, 500);
+    }
     return env.ASSETS.fetch(request);
   },
 };
